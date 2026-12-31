@@ -29,16 +29,15 @@ def hello():
 @app.post("/chat")
 async def chat(request: ChatRequest):
     start = time.perf_counter()
-    model = config.LLM_MODEL if config.LLM_API_KEY else "mock"
     try:
-        reply, tokens = await llm.ask_model(request.message)
+        reply, tokens, model, attempts = await llm.ask_model(request.message)
     except Exception as error:
         latency = int((time.perf_counter() - start) * 1000)
-        database.log_request(model, latency, 0, False, str(error)[:500])
+        database.log_request(config.LLM_MODEL, latency, 0, False, str(error)[:500])
         raise HTTPException(status_code=502, detail="The AI model request failed")
     latency = int((time.perf_counter() - start) * 1000)
     database.log_request(model, latency, tokens, True)
-    return {"reply": reply, "model": model, "latency_ms": latency, "tokens": tokens}
+    return {"reply": reply, "model": model, "latency_ms": latency, "tokens": tokens, "attempts": attempts}
 
 
 @app.get("/stats")

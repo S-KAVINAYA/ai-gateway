@@ -1,6 +1,6 @@
-# AI Gateway (Stage 1)
+# AI Gateway (Stage 2)
 
-Forwards questions to an AI model and records time, tokens and failures.
+Forwards questions to an AI model, retries temporary failures, uses a backup model and logs time, tokens and failures.
 
 ## Folder layout
     ai-gateway/
