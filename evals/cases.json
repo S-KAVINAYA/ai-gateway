@@ -1,0 +1,12 @@
+[
+  {"question": "What does HTTP status code 404 mean?", "must_include": [["not found"]]},
+  {"question": "What does HTTP status code 401 mean?", "must_include": [["unauthorized", "authentication"]]},
+  {"question": "Which data structure works on first in, first out?", "must_include": [["queue"]]},
+  {"question": "Which data structure works on last in, first out?", "must_include": [["stack"]]},
+  {"question": "What is the average time complexity of binary search?", "must_include": [["log n", "log(n)", "logarithmic", "\\log"]]},
+  {"question": "What does ACID stand for in databases?", "must_include": [["atomicity"], ["consistency"], ["isolation"], ["durability"]]},
+  {"question": "Name the four conditions needed for a deadlock.", "must_include": [["mutual exclusion"], ["hold and wait", "hold-and-wait"], ["preemption"], ["circular wait"]]},
+  {"question": "Name the four main principles of object-oriented programming.", "must_include": [["encapsulation"], ["abstraction"], ["inheritance"], ["polymorphism"]]},
+  {"question": "Which SQL clause filters groups after GROUP BY?", "must_include": [["having"]]},
+  {"question": "What is the purpose of an index in a database?", "must_include": [["faster", "speed", "quick", "performance"]]}
+]

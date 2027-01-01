@@ -4,7 +4,7 @@ import sqlite3
 import time
 from contextlib import closing
 
-from app import config
+from app import config, llm
 
 
 def _connect():
@@ -15,7 +15,7 @@ def _connect():
 
 def _key(message: str) -> str:
     # Only extra spaces are ignored. Capital letters can change the meaning.
-    text = config.LLM_MODEL + "|" + " ".join(message.split())
+    text = "|".join([config.LLM_MODEL, llm.SYSTEM_PROMPT, " ".join(message.split())])
     return hashlib.sha256(text.encode()).hexdigest()
 
 
