@@ -2,10 +2,10 @@
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from app import config, database, llm
+from app import cache, config, database, limiter, llm
 
 
 @asynccontextmanager
@@ -27,17 +27,34 @@ def hello():
 
 
 @app.post("/chat")
-async def chat(request: ChatRequest):
+async def chat(request: ChatRequest, x_user_id: str = Header("guest", max_length=50)):
+    # x_user_id is not verified yet. Real login is needed before public use.
+    wait = limiter.check(x_user_id)
+    if wait:
+        raise HTTPException(429, f"Too many requests. Try again in {wait} seconds.", headers={"Retry-After": str(wait)})
+
     start = time.perf_counter()
+
+    def elapsed():
+        return int((time.perf_counter() - start) * 1000)
+
+    hit = cache.get(request.message)
+    if hit:
+        reply, model, saved = hit
+        latency = elapsed()
+        database.log_request(model, latency, 0, True, user_id=x_user_id, cached=True, tokens_saved=saved)
+        return {"reply": reply, "model": model, "latency_ms": latency, "tokens": 0, "attempts": 0, "cached": True}
+
     try:
         reply, tokens, model, attempts = await llm.ask_model(request.message)
     except Exception as error:
-        latency = int((time.perf_counter() - start) * 1000)
-        database.log_request(config.LLM_MODEL, latency, 0, False, str(error)[:500])
+        database.log_request(config.LLM_MODEL, elapsed(), 0, False, str(error)[:500], user_id=x_user_id)
         raise HTTPException(status_code=502, detail="The AI model request failed")
-    latency = int((time.perf_counter() - start) * 1000)
-    database.log_request(model, latency, tokens, True)
-    return {"reply": reply, "model": model, "latency_ms": latency, "tokens": tokens, "attempts": attempts}
+    latency = elapsed()
+    if model != "mock" and reply:
+        cache.put(request.message, reply, model, tokens)
+    database.log_request(model, latency, tokens, True, user_id=x_user_id)
+    return {"reply": reply, "model": model, "latency_ms": latency, "tokens": tokens, "attempts": attempts, "cached": False}
 
 
 @app.get("/stats")

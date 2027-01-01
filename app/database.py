@@ -24,13 +24,20 @@ def init_db():
                    error TEXT
                )"""
         )
+        # Add the new columns to a database created by an earlier stage.
+        existing = [row["name"] for row in conn.execute("PRAGMA table_info(requests)")]
+        new_columns = {"user_id": "TEXT", "cached": "INTEGER DEFAULT 0", "tokens_saved": "INTEGER DEFAULT 0"}
+        for name, kind in new_columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE requests ADD COLUMN {name} {kind}")
 
 
-def log_request(model, latency_ms, total_tokens, success, error=None):
+def log_request(model, latency_ms, total_tokens, success, error=None, user_id=None, cached=False, tokens_saved=0):
     with closing(_connect()) as conn, conn:
         conn.execute(
-            "INSERT INTO requests (model, latency_ms, total_tokens, success, error) VALUES (?, ?, ?, ?, ?)",
-            (model, latency_ms, total_tokens, int(success), error),
+            """INSERT INTO requests (model, latency_ms, total_tokens, success, error, user_id, cached, tokens_saved)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (model, latency_ms, total_tokens, int(success), error, user_id, int(cached), tokens_saved),
         )
 
 
@@ -39,8 +46,11 @@ def get_stats():
         row = conn.execute(
             """SELECT COUNT(*) AS total,
                       COALESCE(SUM(success = 0), 0) AS failed,
-                      COALESCE(AVG(latency_ms), 0) AS avg_latency_ms,
-                      COALESCE(SUM(total_tokens), 0) AS total_tokens
+                      COALESCE(SUM(cached = 1), 0) AS cache_hits,
+                      COALESCE(AVG(CASE WHEN success = 1 AND cached = 0 THEN latency_ms END), 0) AS avg_model_latency_ms,
+                      COALESCE(AVG(CASE WHEN cached = 1 THEN latency_ms END), 0) AS avg_cache_latency_ms,
+                      COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                      COALESCE(SUM(tokens_saved), 0) AS tokens_saved
                FROM requests"""
         ).fetchone()
     return dict(row)

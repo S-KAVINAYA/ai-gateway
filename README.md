@@ -1,6 +1,6 @@
-# AI Gateway (Stage 2)
+# AI Gateway (Stage 3)
 
-Forwards questions to an AI model, retries temporary failures, uses a backup model and logs time, tokens and failures.
+Forwards questions to an AI model, retries temporary failures, uses a backup model and logs time, tokens and failures. Limits requests per user and caches repeated questions.
 
 ## Folder layout
     ai-gateway/

@@ -14,3 +14,5 @@ LLM_RETRIES = int(os.getenv("LLM_RETRIES", "1"))
 # "low" means less thinking, which usually gives faster replies. Empty = model default.
 LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low")
 DB_PATH = os.getenv("DB_PATH", "gateway.db")
+RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "5"))
+CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
