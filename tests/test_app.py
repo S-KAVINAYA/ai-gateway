@@ -80,3 +80,20 @@ def test_dashboard_page_and_data(tmp_path, monkeypatch):
         data = client.get("/dashboard").json()
     assert data["models"] == [{"model": "mock", "count": 1}]
     assert len(data["recent"]) == 1
+
+
+def test_password_protects_everything_but_hello(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "APP_PASSWORD", "secret")
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "test.db"))
+    with TestClient(app) as client:
+        assert client.get("/hello").status_code == 200
+        assert client.get("/stats").status_code == 401
+        assert client.get("/stats", auth=("a", "wrong")).status_code == 401
+        assert client.get("/stats", auth=("a", "secret")).status_code == 200
+
+
+def test_public_server_without_password_is_closed(monkeypatch):
+    monkeypatch.setattr(config, "APP_PASSWORD", "")
+    monkeypatch.setattr(config, "ON_RENDER", True)
+    with TestClient(app) as client:
+        assert client.get("/").status_code == 503

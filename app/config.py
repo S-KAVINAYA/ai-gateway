@@ -16,3 +16,8 @@ LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low")
 DB_PATH = os.getenv("DB_PATH", "gateway.db")
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "5"))
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
+APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
+ON_RENDER = bool(os.getenv("RENDER"))
+# MOCK_MODE=1 gives fake replies even when .env has a key (used for load testing).
+if os.getenv("MOCK_MODE") == "1":
+    LLM_API_KEY = ""

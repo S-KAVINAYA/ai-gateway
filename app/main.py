@@ -7,7 +7,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from app import cache, config, database, limiter, llm
+from app import auth, cache, config, database, limiter, llm
 
 
 @asynccontextmanager
@@ -17,6 +17,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="AI Gateway", lifespan=lifespan)
+app.middleware("http")(auth.require_password)
 
 
 class ChatRequest(BaseModel):
