@@ -1,4 +1,4 @@
-# AI Gateway (Stage 4)
+# AI Gateway (Stage 5)
 
 Forwards questions to an AI model, retries temporary failures, uses a backup model and logs time, tokens and failures. Limits requests per user and caches repeated questions.
 
@@ -40,3 +40,6 @@ Never share or upload `.env`. If the model name is rejected, pick a current one 
 ## Quality check (uses your API key)
     python -m evals.run --save-baseline
     python -m evals.run
+
+## Dashboard
+Start the server and open http://127.0.0.1:8000/

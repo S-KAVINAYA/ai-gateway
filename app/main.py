@@ -1,8 +1,10 @@
 """The web server: the URLs your gateway offers."""
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app import cache, config, database, limiter, llm
@@ -19,6 +21,16 @@ app = FastAPI(title="AI Gateway", lifespan=lifespan)
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
+
+
+@app.get("/", include_in_schema=False)
+def home():
+    return FileResponse(Path(__file__).parent / "static" / "index.html")
+
+
+@app.get("/dashboard")
+def dashboard():
+    return database.get_dashboard()
 
 
 @app.get("/hello")

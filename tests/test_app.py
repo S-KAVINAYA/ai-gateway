@@ -68,3 +68,15 @@ def test_old_database_is_upgraded(tmp_path, monkeypatch):
     database.init_db()
     database.log_request("m", 1, 1, True, user_id="u")
     assert database.get_stats()["total"] == 1
+
+
+def test_dashboard_page_and_data(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "LLM_API_KEY", "")
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "test.db"))
+    limiter.reset()
+    with TestClient(app) as client:
+        assert "AI Gateway" in client.get("/").text
+        client.post("/chat", json={"message": "hi"})
+        data = client.get("/dashboard").json()
+    assert data["models"] == [{"model": "mock", "count": 1}]
+    assert len(data["recent"]) == 1

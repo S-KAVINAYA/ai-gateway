@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Gateway</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #f4f6fa; color: #1c2333; max-width: 900px; margin: 0 auto; padding: 20px; }
+  section { background: #fff; border-radius: 10px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 4px #0001; overflow-x: auto; }
+  h1 { font-size: 1.5rem; } h2 { font-size: 1rem; margin-top: 0; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+  .card { background: #eef2ff; border-radius: 8px; padding: 10px; }
+  .card b { display: block; font-size: 1.4rem; }
+  textarea, input { width: 100%; box-sizing: border-box; padding: 8px; border: 1px solid #ccd; border-radius: 6px; font: inherit; }
+  button { margin-top: 8px; padding: 8px 18px; border: 0; border-radius: 6px; background: #3b5bdb; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; }
+  #reply { white-space: pre-wrap; }
+  .bar { background: #3b5bdb; height: 10px; border-radius: 5px; margin: 2px 0 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  td, th { text-align: left; padding: 6px; border-bottom: 1px solid #eee; }
+</style>
+</head>
+<body>
+<h1>AI Gateway</h1>
+
+<section>
+  <h2>Ask a question</h2>
+  <input id="user" value="guest" maxlength="50" aria-label="User ID">
+  <p><textarea id="message" rows="3" maxlength="4000" placeholder="Type your question"></textarea></p>
+  <button id="send">Send</button>
+  <p id="info"></p>
+  <div id="reply"></div>
+</section>
+
+<section><h2>Statistics</h2><div class="cards" id="cards"></div></section>
+<section><h2>Model calls</h2><div id="models"></div></section>
+<section>
+  <h2>Last 10 requests</h2>
+  <table>
+    <thead><tr><th>Time</th><th>Model</th><th>Latency (ms)</th><th>Tokens</th><th>Result</th></tr></thead>
+    <tbody id="recent"></tbody>
+  </table>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+
+// textContent is used everywhere, so text from the model can never run as code.
+function add(parent, tag, text, className) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (className) element.className = className;
+  parent.appendChild(element);
+  return element;
+}
+
+async function refresh() {
+  const stats = await (await fetch("/stats")).json();
+  const data = await (await fetch("/dashboard")).json();
+
+  $("cards").replaceChildren();
+  const cards = [
+    ["Requests", stats.total], ["Failed", stats.failed], ["Cache hits", stats.cache_hits],
+    ["Avg model latency", (stats.avg_model_latency_ms / 1000).toFixed(1) + " s"],
+    ["Avg cache latency", Math.round(stats.avg_cache_latency_ms) + " ms"],
+    ["Tokens used", stats.total_tokens], ["Tokens saved", stats.tokens_saved]
+  ];
+  for (const [label, value] of cards) {
+    const card = add($("cards"), "div", label, "card");
+    add(card, "b", value);
+  }
+
+  $("models").replaceChildren();
+  const most = Math.max(1, ...data.models.map(m => m.count));
+  for (const m of data.models) {
+    add($("models"), "div", m.model + ": " + m.count);
+    add($("models"), "div", "", "bar").style.width = (100 * m.count / most) + "%";
+  }
+
+  $("recent").replaceChildren();
+  for (const r of data.recent) {
+    const row = add($("recent"), "tr", "");
+    const time = new Date(r.created_at.replace(" ", "T") + "Z").toLocaleTimeString();
+    const result = !r.success ? "Failed" : r.cached ? "Cached" : "OK";
+    for (const value of [time, r.model, r.latency_ms, r.total_tokens, result]) add(row, "td", value);
+  }
+}
+
+$("send").onclick = async () => {
+  const message = $("message").value.trim();
+  if (!message) return;
+  $("send").disabled = true;
+  $("info").textContent = "Waiting for the model...";
+  $("reply").textContent = "";
+  try {
+    const response = await fetch("/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-user-id": $("user").value.trim() || "guest" },
+      body: JSON.stringify({ message })
+    });
+    const body = await response.json();
+    if (response.ok) {
+      $("info").textContent = body.model + " | " + body.latency_ms + " ms | " + body.tokens + " tokens" + (body.cached ? " | from cache" : "");
+      $("reply").textContent = body.reply;
+    } else {
+      $("info").textContent = typeof body.detail === "string" ? body.detail : "Invalid request";
+    }
+    await refresh();
+  } catch (error) {
+    $("info").textContent = "Could not reach the server";
+  }
+  $("send").disabled = false;
+};
+
+refresh();
+</script>
+</body>
+</html>

@@ -54,3 +54,15 @@ def get_stats():
                FROM requests"""
         ).fetchone()
     return dict(row)
+
+
+def get_dashboard():
+    """Requests per model and the latest 10 requests. Error text and user IDs are left out."""
+    with closing(_connect()) as conn:
+        models = conn.execute(
+            "SELECT model, COUNT(*) AS count FROM requests WHERE success = 1 AND cached = 0 GROUP BY model ORDER BY count DESC"
+        ).fetchall()
+        recent = conn.execute(
+            "SELECT created_at, model, latency_ms, total_tokens, success, cached FROM requests ORDER BY id DESC LIMIT 10"
+        ).fetchall()
+    return {"models": [dict(r) for r in models], "recent": [dict(r) for r in recent]}
