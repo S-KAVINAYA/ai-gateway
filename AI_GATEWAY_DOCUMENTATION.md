@@ -4,7 +4,7 @@ Describes the code after the focused improvement phase (client API keys, cache, 
 
 **Status labels:** ✅ Implemented and tested with fakes · ◐ Partial or prototype · ❌ Not implemented
 
-This is a learning prototype. It is not production-ready. The new code has **not yet been run against the live model API, on Windows, or on a public host**.
+This is a learning prototype. It is not production-ready. The developer ran the previous revision (after the first audit) on Windows and made one fresh live model call (3313 ms, 561 tokens), then a cached repeat. This revision was run live on Windows. Backup fallback was verified once by forcing a failure with a non-existent main model name. A public host is unverified.
 
 ## 1. Project overview
 
@@ -22,7 +22,8 @@ This is a learning prototype. It is not production-ready. The new code has **not
 | Rate limiting, per client and global | ◐ One process, in memory | `app/limiter.py` |
 | Response caching, isolated per client | ✅ Exact match | `app/cache.py` |
 | Sharing identical in-flight requests | ✅ One process | `app/service.py` |
-| Token logging | ✅ | `app/database.py` |
+| Failed API key limit | ◐ One process | `clients.guard_chat`, `limiter.auth_failure` |
+| Token and provider-call logging | ✅ | `app/database.py` |
 | Cost calculation | ❌ | |
 | Dashboard password | ◐ One shared password | `app/auth.py` |
 | User accounts and roles | ❌ | |
@@ -100,10 +101,17 @@ sequenceDiagram
 Dashboard password and API keys are separate: `/chat` needs a key and ignores the password; the other pages need the password and ignore keys. The dashboard's question box asks for a key and does not store it.
 
 ### Rate limiting
-Each request must fit both the client's limit (`RATE_LIMIT_PER_MINUTE`, 5) and the global limit (`GLOBAL_RATE_LIMIT_PER_MINUTE`, 30) over a sliding 60 seconds. A refused request counts against neither. Cache hits and failures count. Only authenticated names are stored, and each queue holds at most its limit, so memory is bounded. Requests with a bad key are not rate limited, but they never reach the model.
+Each request must fit both the client's limit (`RATE_LIMIT_PER_MINUTE`, 5) and the global limit (`GLOBAL_RATE_LIMIT_PER_MINUTE`, 30) over a sliding 60 seconds. A refused request counts against neither. Cache hits and failures count. Only authenticated names are stored, and each queue holds at most its limit, so memory is bounded. Bad keys have their own limit, below.
+
+### Failed API keys
+`clients.guard_chat` is middleware that runs before the body is read. A valid key passes straight through. A wrong or missing key is recorded by `limiter.auth_failure` and gets 401, or 429 after `AUTH_FAIL_LIMIT_PER_IP` (10) from one address or `AUTH_FAIL_LIMIT_GLOBAL` (100) in total per minute. Only wrong keys are counted, so a flood cannot lock out valid clients or use their quota. The failure list never exceeds the global limit.
+
+The address is the connection address; the gateway does not read `X-Forwarded-For` itself. Uvicorn, by default, does apply that header when the connection comes from `127.0.0.1`, so local callers can vary their address and only the global limit holds. Behind a hosting proxy all callers may share one address. Start with `--no-proxy-headers` if nothing trusted sits in front.
+
+This limits response behaviour; it does not stop network floods (a reverse proxy should) and does not stop a correct guess. Long random keys are the protection against guessing.
 
 ### Cache
-`cache.make_key` is the SHA-256 of sorted JSON containing: key version, client name, base URL, main model, backup model, system prompt, reasoning effort, mock flag and the **exact** message. Any change gives a new key. Timeouts and retry counts are left out because they do not change an answer's content. A backup model's answer is cached, so it can be served for up to the TTL after the main model recovers; it is not served once the model settings change.
+`cache.make_key` is the SHA-256 of sorted JSON containing: key version, client name, base URL, main model, backup model, system prompt, reasoning effort, timeout, retry count, request deadline, mock flag and the **exact** message. Any change gives a new key. The last three settings decide when the backup takes over. A cached answer would still have been a valid answer, so this is a cautious choice: tuning these settings empties the cache in effect. A backup model's answer is cached, so it can be served for up to the TTL after the main model recovers; it is not served once the model settings change.
 
 Expired rows are ignored on read and deleted at startup and on each write (indexed on `saved_at`).
 
@@ -132,7 +140,7 @@ Provider `total_tokens` is logged per model call. Tokens used by failed, timed-o
 Unchanged: `evals/run.py` scores 10 cases by keywords against `baseline.json`; exit 1 on a drop, 2 if incomplete. It is not connected to CI.
 
 ### Logging
-One row per successful, cached, shared or failed request. Refused requests (401, 422, 429) are not logged. Database failures are written to the console without message text.
+Two tables. `requests`: one row per successful, cached, shared or failed request, with **end-to-end time** inside `/chat` (cache lookup, waiting, retries, cache write; not the request log write itself). `attempts`: one row per **provider call**, including retries and backup, with its own time and outcome. Mock, cached and shared requests add no attempt. Refused requests (401, 422, 429) are not logged. Database failures are written to the console without message text.
 
 ## 5. API
 
@@ -168,22 +176,33 @@ Response (illustrative values):
  "tokens": 60, "attempts": 1, "cached": false, "shared": false}
 ```
 
-`GET /stats` fields: `total`, `failed`, `cache_hits`, `shared_calls`, `avg_model_latency_ms`, `avg_cache_latency_ms`, `total_tokens`, `tokens_saved`.
+`GET /stats` fields: `total`, `failed`, `cache_hits`, `shared_calls`, `avg_uncached_latency_ms`, `avg_cache_latency_ms`, `total_tokens`, `tokens_saved`, `upstream_attempts`, `failed_attempts`, `avg_provider_latency_ms`.
 
-`GET /dashboard`: `{"models": [{"model", "count"}], "recent": [{"created_at", "model", "latency_ms", "total_tokens", "success", "cached", "coalesced"}]}`.
+| Metric | Meaning |
+|---|---|
+| `avg_uncached_latency_ms` | End to end, successful requests not served from cache, mock excluded (includes shared waiters) |
+| `avg_cache_latency_ms` | End to end, cache hits |
+| `avg_provider_latency_ms` | One successful provider call, measured at the gateway, network included |
+| `upstream_attempts`, `failed_attempts` | Provider calls, counted since this upgrade |
+| `models` (dashboard) | Successful requests by final model |
+| `upstream` (dashboard) | Calls, failures and average successful time by model |
+
+**API change:** `avg_model_latency_ms` was replaced by `avg_uncached_latency_ms`.
+
+`GET /dashboard`: `{"models": [{"model", "count"}], "upstream": [{"model", "attempts", "failed", "avg_ok_ms"}], "recent": [{"created_at", "model", "latency_ms", "total_tokens", "success", "cached", "coalesced"}]}`.
 
 | Code | Meaning |
 |---|---|
 | 401 | Missing or wrong API key or password |
 | 422 | Missing, blank or too long message |
-| 429 | Rate limit; see `Retry-After` |
+| 429 | Rate limit, or too many wrong keys; see `Retry-After` |
 | 502 | Model call failed |
 | 503 | No API clients configured, or on Render without `APP_PASSWORD` |
 | 500 | Unhandled error |
 
 ## 6. Database
 
-Two independent tables in one SQLite file (`DB_PATH`). There are no relationships or foreign keys.
+Three independent tables in one SQLite file (`DB_PATH`). There are no relationships or foreign keys.
 
 ```mermaid
 erDiagram
@@ -200,6 +219,13 @@ erDiagram
         INTEGER tokens_saved
         INTEGER coalesced
     }
+    attempts {
+        INTEGER id PK
+        TEXT created_at
+        TEXT model
+        INTEGER latency_ms
+        TEXT outcome
+    }
     cache {
         TEXT key PK
         TEXT reply
@@ -214,6 +240,7 @@ erDiagram
 - `cache` is created at startup by `cache.init_cache`. The database uses WAL mode.
 - Writes: `log_request` inserts; `cache.put` uses `INSERT OR REPLACE`. All values are passed as query parameters.
 - Each operation opens and closes its own connection; during `/chat` it runs in a worker thread.
+- **This upgrade** only adds the `attempts` table; existing rows are not altered. Old request times were already end to end. No provider-call history is invented for the past. To keep a backup, stop the server and copy `gateway.db`.
 - Rows written before this change hold client-typed IDs in `user_id`, which were never verified.
 
 ## 7. Engineering concepts and trade-offs
@@ -247,10 +274,11 @@ python -m pytest
 python -m pytest --cov=app --cov=evals --cov-report=term-missing
 ```
 
-**Result** (Linux, Python 3.13.18): **80 passed**, 1 deprecation warning. **98% line coverage** (377 statements, 9 missed).
+**Result** (Linux, Python 3.13.18): **91 passed**, 1 deprecation warning. **97% line coverage** (427 statements, 12 missed). Full output: `TEST_RESULTS.md`.
 
 | File | Covers |
 |---|---|
+| `tests/test_audit2.py` | Fallback settings in cache key, failed-key limit, metrics, migration |
 | `tests/test_cache.py` | Whitespace, configuration changes, client isolation, expiry |
 | `tests/test_auth_and_limits.py` | Keys, bypass attempts, global limit, key leakage, password |
 | `tests/test_validation.py` | Blank, empty, maximum length |
@@ -268,17 +296,36 @@ python -m pytest --cov=app --cov=evals --cov-report=term-missing
 
 ## 9. Performance
 
-### Old versus new, same environment
-Same Linux machine (2 CPUs), mock replies, `loadtest.py`: 500 requests at concurrency 20, unique messages. Five runs each, alternating. Values are medians.
+Linux cloud machine with 2 CPUs, mock replies, `loadtest.py`: 500 requests at concurrency 20, unique messages, no errors. Nine runs per version, alternating, in one session. Median (range).
 
-| Version | Errors | Throughput (range) | p50 | p95 |
-|---|---|---|---|---|
-| Before | 0 | 490 req/s (425 to 512) | 32 ms | 90 ms |
-| After | 0 | 380 req/s (358 to 460) | 41 ms | 116 ms |
+| Version | Requests/s | p50 ms | p95 ms |
+|---|---|---|---|
+| A: before any fixes | 457 (373 to 490) | 34 (31 to 41) | 102 (93 to 123) |
+| B: after audit 1 | 367 (287 to 438) | 40 (37 to 55) | 128 (94 to 163) |
+| C: audit 2, key check as plain `def` | 363 (282 to 401) | 44 (38 to 57) | 115 (106 to 161) |
+| D: audit 2, final | 381 (345 to 441) | 43 (34 to 45) | 110 (96 to 128) |
 
-**The new version is about 22% slower in this test.** The likely cause is the extra thread hand-offs and task per request, but it was not profiled. The test cannot show the benefits: with a mock model there are no network connections to reuse and no identical requests. Rate limits were raised, and the new run uses one API key instead of many typed IDs. The load generator ran on the same machine.
+D is about 17% below A. D, C and B overlap heavily, so no difference between them is shown. The machine is noisy (an earlier session gave A 500 and B 379 over 7 runs).
 
-The earlier Windows laptop result (56 req/s, p50 342 ms, p95 386 ms) belongs to the **old** version. Rerun it on the new one before quoting a figure.
+### Where the time goes
+`python profile_stages.py` (1000 sequential requests, in-process, median ms):
+
+| Stage | ms |
+|---|---|
+| Whole request | 3.6 to 4.2 |
+| Request log write (SQLite) | 1.17 |
+| Cache lookup (SQLite) | 0.34 |
+| Two `to_thread` calls, including the database work above | 0.9 to 1.0 each |
+| Cache key | 0.03 |
+| API key check, rate limit, mock model | under 0.01 each |
+
+The remaining time is framework, middleware, task and client overhead that was not separated. The thread hand-off is about 0.4 to 0.5 ms per request.
+
+**Experiment** (7 runs, not shipped): version B with database calls back on the event loop gave 422 req/s (331 to 465) against 379 (358 to 435). This suggests threads explain part of the gap to A, not all of it; the ranges overlap. Offloading is kept, because a slow disk would otherwise stall every request.
+
+**Change made:** `require_client` was a plain `def`, which FastAPI runs in a worker thread. It is now `async def`. The measured effect (C to D) is within noise.
+
+The load test uses mock replies, so it does not exercise provider-attempt logging or connection reuse. Profiling is sequential, so it does not show queueing under concurrency. The earlier Windows figure (56 req/s) belongs to version A.
 
 ### Earlier live observations (old version)
 Cached repeats took 26 to 94 ms. A "Reply with one word only." prompt lowered the quality score from 10/10 to 6/10 (one run). Read timeouts and 503s were seen on `gemini-3.8-flash`.
@@ -298,7 +345,7 @@ Cached repeats took 26 to 94 ms. A "Reply with one word only." prompt lowered th
 
 **Remaining limits**
 1. Keys and password are plain text in the environment; revoking a key means editing it and restarting.
-2. No limit on guessing the password or keys (long random keys make guessing impractical; a weak password does not).
+2. No limit on guessing the dashboard password. Wrong API keys are limited, per process.
 3. Local use is plain HTTP. Use HTTPS for anything remote.
 4. No personal data masking or prompt-injection defence.
 5. Cached replies are unencrypted on disk.
@@ -314,7 +361,7 @@ ai-gateway/
   evals/    run.py cases.json baseline.json
   tests/    conftest.py and test_*.py
   docs/     dashboard.png
-  loadtest.py  requirements.txt  .env.example  README.md
+  loadtest.py  profile_stages.py  requirements.txt  .env.example  README.md
 ```
 
 ```powershell
@@ -335,7 +382,7 @@ Before `/chat` works, make a key and put it in `.env` as `CLIENT_API_KEYS=dashbo
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-**Variables:** `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_BACKUP_MODEL`, `LLM_TIMEOUT`, `LLM_RETRIES`, `LLM_REASONING_EFFORT`, `DB_PATH`, `RATE_LIMIT_PER_MINUTE`, `CACHE_TTL_SECONDS`, `APP_PASSWORD`, `CLIENT_API_KEYS`, `GLOBAL_RATE_LIMIT_PER_MINUTE`, `REQUEST_DEADLINE`, `MOCK_MODE`. `RENDER` is set by the host.
+**Variables:** `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_BACKUP_MODEL`, `LLM_TIMEOUT`, `LLM_RETRIES`, `LLM_REASONING_EFFORT`, `DB_PATH`, `RATE_LIMIT_PER_MINUTE`, `CACHE_TTL_SECONDS`, `APP_PASSWORD`, `CLIENT_API_KEYS`, `GLOBAL_RATE_LIMIT_PER_MINUTE`, `AUTH_FAIL_LIMIT_PER_IP`, `AUTH_FAIL_LIMIT_GLOBAL`, `REQUEST_DEADLINE`, `MOCK_MODE`. `RENDER` is set by the host.
 
 **Quality check** (real API calls):
 
@@ -396,7 +443,7 @@ python -m evals.run
 17. **Timeout or deadline?** One attempt, or all attempts.
 18. **How are network tests written?** `httpx.MockTransport`.
 19. **Why validate without trimming?** Indentation is part of the question.
-20. **Is 98% coverage proof of correctness?** No. It shows lines ran, not that every case is right.
+20. **Is 97% coverage proof of correctness?** No. It shows lines ran, not that every case is right.
 
 ### 10 system design questions
 1. **Three instances?** Shared limits and in-flight state in Redis, shared database.
@@ -424,10 +471,10 @@ python -m evals.run
 
 ## 15. Summary
 
-AI Gateway is a FastAPI prototype in front of Gemini models with client API keys, per-client and global rate limits, an exact-match cache isolated per client, response validation with backup-model fallback, a request deadline, sharing of identical in-flight requests, SQLite logging, a dashboard and a keyword quality check. 80 automated tests pass with faked model calls.
+AI Gateway is a FastAPI prototype in front of Gemini models with client API keys, per-client and global rate limits, an exact-match cache isolated per client, response validation with backup-model fallback, a request deadline, sharing of identical in-flight requests, SQLite logging, a dashboard and a keyword quality check. 91 automated tests pass with faked model calls.
 
 **Resume draft** (after you have run it live and can explain it):
 
 > **AI Gateway** | Python, FastAPI, SQLite, httpx
 > - Built an LLM gateway with API-key authentication, rate limiting, caching and backup-model fallback.
-> - Fixed cache-isolation, rate-limit bypass and response-validation defects, with 80 automated tests (98% line coverage).
+> - Fixed cache-isolation, rate-limit bypass and response-validation defects, with 91 automated tests (97% line coverage).

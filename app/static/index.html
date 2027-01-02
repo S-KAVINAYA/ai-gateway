@@ -33,11 +33,18 @@
 </section>
 
 <section><h2>Statistics</h2><div class="cards" id="cards"></div></section>
-<section><h2>Model calls</h2><div id="models"></div></section>
+<section><h2>Successful requests by final model</h2><div id="models"></div></section>
+<section>
+  <h2>Provider calls (including retries and backup)</h2>
+  <table>
+    <thead><tr><th>Model</th><th>Attempts</th><th>Failed</th><th>Avg successful call (ms)</th></tr></thead>
+    <tbody id="upstream"></tbody>
+  </table>
+</section>
 <section>
   <h2>Last 10 requests</h2>
   <table>
-    <thead><tr><th>Time</th><th>Model</th><th>Latency (ms)</th><th>Tokens</th><th>Result</th></tr></thead>
+    <thead><tr><th>Time</th><th>Model</th><th>Request time (ms)</th><th>Tokens</th><th>Result</th></tr></thead>
     <tbody id="recent"></tbody>
   </table>
 </section>
@@ -61,8 +68,10 @@ async function refresh() {
   $("cards").replaceChildren();
   const cards = [
     ["Requests", stats.total], ["Failed", stats.failed], ["Cache hits", stats.cache_hits], ["Shared calls", stats.shared_calls],
-    ["Avg model latency", (stats.avg_model_latency_ms / 1000).toFixed(1) + " s"],
-    ["Avg cache latency", Math.round(stats.avg_cache_latency_ms) + " ms"],
+    ["Avg uncached request (end to end)", (stats.avg_uncached_latency_ms / 1000).toFixed(1) + " s"],
+    ["Avg provider call (successful)", (stats.avg_provider_latency_ms / 1000).toFixed(1) + " s"],
+    ["Provider calls", stats.upstream_attempts], ["Failed provider calls", stats.failed_attempts],
+    ["Avg cached request", Math.round(stats.avg_cache_latency_ms) + " ms"],
     ["Tokens used", stats.total_tokens], ["Tokens saved", stats.tokens_saved]
   ];
   for (const [label, value] of cards) {
@@ -75,6 +84,12 @@ async function refresh() {
   for (const m of data.models) {
     add($("models"), "div", m.model + ": " + m.count);
     add($("models"), "div", "", "bar").style.width = (100 * m.count / most) + "%";
+  }
+
+  $("upstream").replaceChildren();
+  for (const u of data.upstream) {
+    const row = add($("upstream"), "tr", "");
+    for (const value of [u.model, u.attempts, u.failed, u.avg_ok_ms === null ? "-" : Math.round(u.avg_ok_ms)]) add(row, "td", value);
   }
 
   $("recent").replaceChildren();

@@ -1,9 +1,10 @@
 """API client keys: the server decides who the caller is, based only on the secret key."""
 import secrets
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
+from fastapi.responses import JSONResponse
 
-from app import config
+from app import config, limiter
 
 MIN_KEY_LENGTH = 16
 
@@ -22,13 +23,35 @@ def parse(text: str) -> dict:
     return clients
 
 
-def require_client(x_api_key: str | None = Header(None)) -> str:
-    """FastAPI dependency: return the client's name, or refuse the request."""
-    clients = parse(config.CLIENT_API_KEYS)
-    if not clients:
-        raise HTTPException(503, "No API clients are configured. Set CLIENT_API_KEYS.")
-    supplied = (x_api_key or "").encode()
-    for name, key in clients.items():
-        if secrets.compare_digest(supplied, key.encode()):
+def identify(key: str | None):
+    """Return the client's name, or None."""
+    supplied = (key or "").encode()
+    for name, known in parse(config.CLIENT_API_KEYS).items():
+        if secrets.compare_digest(supplied, known.encode()):
             return name
-    raise HTTPException(401, "Missing or invalid API key")
+    return None
+
+
+async def guard_chat(request: Request, call_next):
+    """Runs before the request body is read. Only wrong keys are counted, so a
+    flood of bad requests can never lock out a client that has a valid key."""
+    if request.url.path == "/chat" and parse(config.CLIENT_API_KEYS):
+        if identify(request.headers.get("x-api-key")) is None:
+            # The connection's address. X-Forwarded-For is deliberately not read here.
+            address = request.client.host if request.client else "unknown"
+            wait = limiter.auth_failure(address)
+            if wait:
+                return JSONResponse({"detail": "Too many failed attempts"}, 429, {"Retry-After": str(wait)})
+            return JSONResponse({"detail": "Missing or invalid API key"}, 401)
+    return await call_next(request)
+
+
+async def require_client(x_api_key: str | None = Header(None)) -> str:
+    """FastAPI dependency: return the client's name, or refuse the request.
+    async on purpose: a plain def would be run in a worker thread on every request."""
+    if not parse(config.CLIENT_API_KEYS):
+        raise HTTPException(503, "No API clients are configured. Set CLIENT_API_KEYS.")
+    name = identify(x_api_key)
+    if name is None:
+        raise HTTPException(401, "Missing or invalid API key")
+    return name

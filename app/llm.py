@@ -67,8 +67,9 @@ async def _call(model: str, message: str):
     return _parse(response)
 
 
-async def ask_model(message: str):
-    """Return (reply_text, total_tokens, model_used, attempts)."""
+async def ask_model(message: str, record: list | None = None):
+    """Return (reply_text, total_tokens, model_used, attempts).
+    If record is a list, one (model, milliseconds, outcome) is added for every provider call."""
     if not config.LLM_API_KEY:
         return f"[mock reply] You said: {message}", 0, "mock", 1
 
@@ -85,22 +86,34 @@ async def ask_model(message: str):
             if left <= 0:
                 break
             attempts += 1
+            started = time.perf_counter()
+            outcome = "cancelled"
             try:
                 # wait_for limits the whole call; the httpx timeout only limits each network step
                 reply, tokens = await asyncio.wait_for(_call(model, message), min(left, config.LLM_TIMEOUT))
+                outcome = "ok"
                 return reply, tokens, model, attempts
             except InvalidResponse as error:
+                outcome = "invalid response"
                 errors.append(f"{model}: {error}")
                 break  # go to the backup instead of paying for the same bad answer again
             except httpx.HTTPStatusError as error:
                 code = error.response.status_code
+                outcome = f"HTTP {code}"
                 errors.append(f"{model}: HTTP {code}")
                 if code in KEY_OR_REQUEST_CODES:
                     raise LLMError("; ".join(errors))
                 if code not in TEMPORARY_CODES:
                     break  # for example 404: go straight to the next model
             except (httpx.RequestError, asyncio.TimeoutError) as error:
-                errors.append(f"{model}: {type(error).__name__}")
+                outcome = type(error).__name__
+                errors.append(f"{model}: {outcome}")
+            except Exception as error:
+                outcome = type(error).__name__
+                raise
+            finally:  # runs for every attempt, whatever happened
+                if record is not None:
+                    record.append((model, int((time.perf_counter() - started) * 1000), outcome))
             if retry < config.LLM_RETRIES:
                 pause = 2**retry
                 if model_deadline - time.monotonic() <= pause:

@@ -7,7 +7,8 @@ A learning prototype that sits between a client and an LLM (Gemini through its O
 ## What it does
 - Retries temporary errors, then tries a backup model
 - Validates model answers and enforces an overall deadline
-- Identifies API clients by key, with per-client and global rate limits
+- Identifies API clients by key, with per-client and global rate limits, and limits wrong-key attempts
+- Records end-to-end request time and each provider call separately
 - Caches exact repeat questions per client for one hour, and merges identical requests in progress
 - Logs latency, tokens and failures, shown on a dashboard
 - Password for the dashboard pages
@@ -44,8 +45,8 @@ Call the API with the header `X-API-Key: YOUR_KEY`.
     python -m evals.run
 
 ## Measured
-- 80 tests pass, 98% line coverage (Linux, Python 3.13, faked model calls)
-- Mock load test, same Linux machine, median of 5 runs: 380 req/s after the fixes, 490 req/s before
+- 91 tests pass, 97% line coverage (Linux, Python 3.13, faked model calls)
+- Mock load test, same Linux machine, median of 9 runs: 381 req/s now, 457 req/s before the fixes
 
 Small tests, not production benchmarks.
 

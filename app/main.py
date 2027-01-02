@@ -21,6 +21,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AI Gateway", lifespan=lifespan)
 app.middleware("http")(auth.require_password)
+app.middleware("http")(clients.guard_chat)
 
 
 class ChatRequest(BaseModel):

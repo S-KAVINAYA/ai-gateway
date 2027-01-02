@@ -9,6 +9,7 @@ from app import config
 WINDOW = 60
 _clients = defaultdict(deque)  # only authenticated names get here, so this cannot grow without limit
 _everyone = deque()
+_failures = deque()  # (time, address); never longer than the global failure limit
 
 
 def check(client: str) -> int:
@@ -31,6 +32,21 @@ def check(client: str) -> int:
     return 0
 
 
+def auth_failure(address: str) -> int:
+    """Record a wrong API key. Return 0, or the seconds to wait if there were too many."""
+    now = time.monotonic()
+    while _failures and now - _failures[0][0] >= WINDOW:
+        _failures.popleft()
+    mine = [when for when, who in _failures if who == address]
+    for times, limit in ((mine, config.AUTH_FAIL_LIMIT_PER_IP),
+                         ([when for when, _ in _failures], config.AUTH_FAIL_LIMIT_GLOBAL)):
+        if len(times) >= limit:
+            return max(1, math.ceil(WINDOW - (now - (times[0] if times else now))))
+    _failures.append((now, address))
+    return 0
+
+
 def reset():
     _clients.clear()
     _everyone.clear()
+    _failures.clear()

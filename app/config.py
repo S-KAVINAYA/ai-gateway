@@ -19,6 +19,9 @@ DB_PATH = os.getenv("DB_PATH", "gateway.db")
 CLIENT_API_KEYS = os.getenv("CLIENT_API_KEYS", "")
 RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE", "5"))
 GLOBAL_RATE_LIMIT_PER_MINUTE = int(os.getenv("GLOBAL_RATE_LIMIT_PER_MINUTE", "30"))
+# wrong or missing API keys per minute: per network address, and in total
+AUTH_FAIL_LIMIT_PER_IP = int(os.getenv("AUTH_FAIL_LIMIT_PER_IP", "10"))
+AUTH_FAIL_LIMIT_GLOBAL = int(os.getenv("AUTH_FAIL_LIMIT_GLOBAL", "100"))
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
 APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()   # dashboard pages
 ON_RENDER = bool(os.getenv("RENDER"))

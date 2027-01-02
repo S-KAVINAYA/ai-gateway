@@ -2,7 +2,7 @@
 import asyncio
 import logging
 
-from app import cache, llm
+from app import cache, database, llm
 
 log = logging.getLogger("gateway")
 _inflight = {}  # cache key -> task that is producing the answer
@@ -22,7 +22,12 @@ async def _produce(key: str, message: str):
     if hit:
         reply, model, tokens = hit
         return {"reply": reply, "model": model, "tokens": tokens, "attempts": 0, "cached": True}
-    reply, tokens, model, attempts = await llm.ask_model(message)
+    calls = []
+    try:
+        reply, tokens, model, attempts = await llm.ask_model(message, record=calls)
+    finally:  # failed requests must be counted too
+        if calls:
+            await safely(database.log_attempts, calls)
     if model != "mock":
         await safely(cache.put, key, reply, model, tokens)
     return {"reply": reply, "model": model, "tokens": tokens, "attempts": attempts, "cached": False}

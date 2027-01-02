@@ -12,7 +12,7 @@ def make_key(client: str, message: str) -> str:
     """Everything that can change the answer, or who may see it, goes into the key.
     JSON keeps the fields separate, so text cannot spill from one field into another."""
     parts = {
-        "version": 2,
+        "version": 3,
         "client": client,
         "base_url": config.LLM_BASE_URL.rstrip("/"),
         "model": config.LLM_MODEL,
@@ -20,6 +20,10 @@ def make_key(client: str, message: str) -> str:
         "system_prompt": llm.SYSTEM_PROMPT,
         "reasoning_effort": config.LLM_REASONING_EFFORT,
         "mock": not config.LLM_API_KEY,
+        # these decide when the backup takes over
+        "timeout": config.LLM_TIMEOUT,
+        "retries": config.LLM_RETRIES,
+        "deadline": config.REQUEST_DEADLINE,
         "message": message,  # exactly as sent: indentation and line breaks matter
     }
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
