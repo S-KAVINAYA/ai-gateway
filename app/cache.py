@@ -1,5 +1,6 @@
 """Saves answers, so a repeated question does not call the AI model again."""
 import hashlib
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -7,27 +8,48 @@ from contextlib import closing
 from app import config, llm
 
 
+def make_key(client: str, message: str) -> str:
+    """Everything that can change the answer, or who may see it, goes into the key.
+    JSON keeps the fields separate, so text cannot spill from one field into another."""
+    parts = {
+        "version": 2,
+        "client": client,
+        "base_url": config.LLM_BASE_URL.rstrip("/"),
+        "model": config.LLM_MODEL,
+        "backup_model": config.LLM_BACKUP_MODEL,
+        "system_prompt": llm.SYSTEM_PROMPT,
+        "reasoning_effort": config.LLM_REASONING_EFFORT,
+        "mock": not config.LLM_API_KEY,
+        "message": message,  # exactly as sent: indentation and line breaks matter
+    }
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
 def _connect():
-    conn = sqlite3.connect(config.DB_PATH)
-    conn.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, reply TEXT, model TEXT, tokens INTEGER, saved_at REAL)")
-    return conn
+    return sqlite3.connect(config.DB_PATH, timeout=10)
 
 
-def _key(message: str) -> str:
-    # Only extra spaces are ignored. Capital letters can change the meaning.
-    text = "|".join([config.LLM_MODEL, llm.SYSTEM_PROMPT, " ".join(message.split())])
-    return hashlib.sha256(text.encode()).hexdigest()
+def init_cache():
+    with closing(_connect()) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, reply TEXT, model TEXT, tokens INTEGER, saved_at REAL)")
+        conn.execute("CREATE INDEX IF NOT EXISTS cache_saved_at ON cache (saved_at)")
+        _delete_expired(conn)
 
 
-def get(message: str):
+def _delete_expired(conn):
+    conn.execute("DELETE FROM cache WHERE saved_at <= ?", (time.time() - config.CACHE_TTL_SECONDS,))
+
+
+def get(key: str):
     """Return (reply, model, tokens) or None."""
     with closing(_connect()) as conn:
         return conn.execute(
             "SELECT reply, model, tokens FROM cache WHERE key = ? AND saved_at > ?",
-            (_key(message), time.time() - config.CACHE_TTL_SECONDS),
+            (key, time.time() - config.CACHE_TTL_SECONDS),
         ).fetchone()
 
 
-def put(message: str, reply: str, model: str, tokens: int):
+def put(key: str, reply: str, model: str, tokens: int):
     with closing(_connect()) as conn, conn:
-        conn.execute("INSERT OR REPLACE INTO cache VALUES (?, ?, ?, ?, ?)", (_key(message), reply, model, tokens, time.time()))
+        _delete_expired(conn)
+        conn.execute("INSERT OR REPLACE INTO cache VALUES (?, ?, ?, ?, ?)", (key, reply, model, tokens, time.time()))

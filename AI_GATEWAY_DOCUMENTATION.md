@@ -1,10 +1,10 @@
 # AI Gateway: Technical Documentation
 
-Source audited: `github.com/S-KAVINAYA/ai-gateway`, commit `020c8d7` ("Stage 6: password, load test, README").
+Describes the code after the focused improvement phase (client API keys, cache, validation, response checking, reliability).
 
-**Status labels:** ✅ Implemented · ◐ Partial or prototype · ❌ Not implemented
+**Status labels:** ✅ Implemented and tested with fakes · ◐ Partial or prototype · ❌ Not implemented
 
-This is a learning prototype. It is not production-ready.
+This is a learning prototype. It is not production-ready. The new code has **not yet been run against the live model API, on Windows, or on a public host**.
 
 ## 1. Project overview
 
@@ -15,17 +15,19 @@ This is a learning prototype. It is not production-ready.
 | Capability | Status | Where |
 |---|---|---|
 | Forward a question to an LLM | ✅ | `app/llm.py` |
-| Retry and backup model | ✅ (backup never observed against the live API) | `llm.ask_model` |
-| Switching between providers | ❌ Both models use one base URL and key | |
-| Rate limiting | ◐ In memory, unverified user ID | `app/limiter.py` |
-| Response caching | ◐ Exact match | `app/cache.py` |
+| Retry, backup model, overall deadline | ✅ | `llm.ask_model` |
+| Response validation | ✅ | `llm._parse` |
+| Switching between providers | ❌ | Both models use one base URL and key |
+| Client API keys | ✅ Static list, no self-service | `app/clients.py` |
+| Rate limiting, per client and global | ◐ One process, in memory | `app/limiter.py` |
+| Response caching, isolated per client | ✅ Exact match | `app/cache.py` |
+| Sharing identical in-flight requests | ✅ One process | `app/service.py` |
 | Token logging | ✅ | `app/database.py` |
 | Cost calculation | ❌ | |
-| Password protection | ◐ One shared password | `app/auth.py` |
-| Per-user accounts and authorization | ❌ | |
+| Dashboard password | ◐ One shared password | `app/auth.py` |
+| User accounts and roles | ❌ | |
 | Personal data masking | ❌ | |
 | Quality check | ◐ Manual, 10 keyword cases | `evals/run.py` |
-| Dashboard | ✅ | `app/static/index.html` |
 | Streaming, conversation history | ❌ | |
 
 ## 2. Technology stack
@@ -35,8 +37,8 @@ This is a learning prototype. It is not production-ready.
 | Python | All server code | Common in AI work | One process uses one core for Python code |
 | FastAPI, Pydantic | API and validation | Async support, automatic `/docs` | Blocking calls inside `async def` stall the server |
 | Uvicorn | ASGI server | Standard for FastAPI | Run here as a single process |
-| httpx | Calls to the model | Async client | A new client per call, so no connection reuse |
-| SQLite | Request log and cache | No setup on Windows | One writer at a time, local file only |
+| httpx | Calls to the model | Async client, one shared instance | Must be closed at shutdown |
+| SQLite (WAL mode) | Request log and cache | No setup on Windows | One writer at a time, local file only |
 | In-memory `deque` | Rate limit | Simple | Lost on restart, not shared between instances |
 | python-dotenv | Configuration | Keeps secrets out of code | Plain text file on disk |
 | HTML, CSS, JavaScript | Dashboard | No build step | Manual DOM code |
@@ -49,29 +51,20 @@ This is a learning prototype. It is not production-ready.
 
 ```mermaid
 flowchart LR
-    B[Browser or API client] --> A[auth.require_password]
-    A --> M[main.py routes]
-    M --> L[limiter.check]
-    M --> C[cache.get and put]
-    M --> P[llm.ask_model]
-    M --> D[database.py]
-    C --> S[(SQLite file)]
-    D --> S
-    P --> G[Gemini API]
+    B[API client] -- X-API-Key --> K[clients.require_client]
+    W[Dashboard] -- password --> A[auth.require_password]
+    W -- X-API-Key --> K
+    K --> V[validation and limiter.check]
+    V --> S[service.answer]
+    S --> C[cache]
+    S --> P[llm.ask_model]
+    V --> D[database]
+    A --> D
+    C --> Q[(SQLite)]
+    D --> Q
+    P --> G[Model API]
     E[evals/run.py] --> P
 ```
-
-| Component | Responsibility |
-|---|---|
-| `auth.require_password` | HTTP middleware. Checks Basic authentication on every path except `/hello` |
-| `main.chat` | Runs the request flow |
-| `limiter.check` | Sliding 60-second window per `x-user-id` |
-| `cache.get`, `cache.put` | Hash lookup with expiry |
-| `llm.ask_model`, `llm._call` | Retry, fallback, provider request |
-| `database.*` | Log rows and summary queries |
-| `config` | Reads settings once, at import |
-
-All communication is in-process function calls, except HTTPS to the model provider.
 
 ```mermaid
 sequenceDiagram
@@ -79,89 +72,71 @@ sequenceDiagram
     participant G as Gateway
     participant DB as SQLite
     participant M as Model API
-    U->>G: POST /chat
-    G->>G: password check, validation, rate limit
-    G->>DB: cache lookup
-    alt cache hit
-        G->>DB: log cached=1
-        G-->>U: saved reply
-    else cache miss
-        G->>M: main model, retry if temporary
-        opt main model failed
-            G->>M: backup model, retry if temporary
-        end
-        alt success
-            G->>DB: store cache and log
-            G-->>U: reply
-        else all attempts failed
-            G->>DB: log success=0
-            G-->>U: 502
+    U->>G: POST /chat with X-API-Key
+    G->>G: identify client, validate, rate limit
+    alt identical request already running
+        G->>G: wait for its result
+    else
+        G->>DB: cache lookup
+        opt cache miss
+            G->>M: main model
+            opt failed or invalid answer
+                G->>M: backup model
+            end
+            G->>DB: save valid answer
         end
     end
+    G->>DB: log this request
+    G-->>U: reply, or 502
 ```
 
-**External dependency:** the model provider.
-
-**Failure points:** provider outage or quota; one API key and base URL shared by both models; the SQLite file (an error there turns a request into a 500, even after a successful model call); the single server process.
+**External dependency:** the model provider. **Failure points:** provider outage or quota, one provider key for both models, the single process, the local database file. A database error during `/chat` is logged to the console and the answer is still returned.
 
 ## 4. Feature implementation
 
-### Model integration
-`llm._call` sends `POST {LLM_BASE_URL}/chat/completions` with a Bearer key, a system message (`SYSTEM_PROMPT`), the user message and, if set, `reasoning_effort`. It reads `choices[0].message.content` and `usage.total_tokens`. With no API key, or `MOCK_MODE=1`, `ask_model` returns a mock reply.
+### Client authentication
+`CLIENT_API_KEYS` holds `name:key` pairs. `clients.parse` requires unique names and keys of at least 16 characters, and is run at startup so a bad setting stops the server. `require_client` compares the `X-API-Key` header with each key using `secrets.compare_digest` and returns the **name**. No client-supplied ID is read. With no keys configured, `/chat` returns 503. The database stores the name in the `user_id` column, never the key.
 
-### Retry and fallback
-Models are tried in order: `LLM_MODEL`, then `LLM_BACKUP_MODEL`. Each gets `1 + LLM_RETRIES` attempts.
+Dashboard password and API keys are separate: `/chat` needs a key and ignores the password; the other pages need the password and ignore keys. The dashboard's question box asks for a key and does not store it.
+
+### Rate limiting
+Each request must fit both the client's limit (`RATE_LIMIT_PER_MINUTE`, 5) and the global limit (`GLOBAL_RATE_LIMIT_PER_MINUTE`, 30) over a sliding 60 seconds. A refused request counts against neither. Cache hits and failures count. Only authenticated names are stored, and each queue holds at most its limit, so memory is bounded. Requests with a bad key are not rate limited, but they never reach the model.
+
+### Cache
+`cache.make_key` is the SHA-256 of sorted JSON containing: key version, client name, base URL, main model, backup model, system prompt, reasoning effort, mock flag and the **exact** message. Any change gives a new key. Timeouts and retry counts are left out because they do not change an answer's content. A backup model's answer is cached, so it can be served for up to the TTL after the main model recovers; it is not served once the model settings change.
+
+Expired rows are ignored on read and deleted at startup and on each write (indexed on `saved_at`).
+
+### Sharing identical requests
+`service.answer` keeps one task per cache key in `_inflight`. The lookup and task creation happen with no `await` between them, so only one task is created. Later identical requests from the same client await it. `asyncio.shield` stops one disconnecting caller from cancelling the others. Shared requests are logged with `coalesced=1` and 0 tokens. A shared failure is returned to all and not remembered.
+
+### Input validation
+`message` must be 1 to 4000 characters and not only whitespace (422). The text is passed on unchanged; the dashboard no longer trims it.
+
+### Model calls and response checking
+`llm._call` uses one shared `httpx.AsyncClient`. `llm._parse` raises `InvalidResponse` unless the body is JSON with a non-blank string at `choices[0].message.content`. A missing or odd `usage` counts as 0 tokens.
 
 | Result | Action |
 |---|---|
-| 429, 500, 502, 503, 504 | Retry, then next model |
-| Timeout or network error (`httpx.TransportError`) | Retry, then next model |
-| 400, 401, 403 | Stop immediately |
-| Other HTTP errors, such as 404 | Next model, no retry |
-| Unexpected response shape | **Not handled**: no retry or fallback, returns 502 |
+| 429, 500, 502, 503, 504, network error, timeout | Retry, then backup |
+| Invalid response | Backup immediately, no retry |
+| 400, 401, 403 | Stop |
+| Other HTTP status | Backup, no retry |
 
-The wait before retry *n* (from 0) is `2**n` seconds. With one retry that is 1 second, so "exponential backoff" only becomes visible with more retries. There is no random jitter, and `Retry-After` from the provider is ignored.
+**Deadline.** `REQUEST_DEADLINE` (120 s) covers all model attempts. Each model gets an equal share of the time left, so a hanging main model still leaves time for the backup. `asyncio.wait_for` limits each whole attempt to `min(LLM_TIMEOUT, share left)`. With defaults, a main model that hangs for 60 s is **not** retried; fast failures still are. Database waits are outside this deadline.
 
-**Worst case with defaults:** 4 attempts × 60 s + 2 s of waiting = about 242 s. The httpx timeout applies to each network operation rather than the whole call, so it can be longer. There is no overall deadline or circuit breaker.
+### Token tracking, cost, privacy
+Provider `total_tokens` is logged per model call. Tokens used by failed, timed-out or invalid attempts are not counted. `tokens_saved` is an estimate. **No cost calculation. No personal data masking**; replies are stored unencrypted until deleted after expiry.
 
-### Request and response processing
-`ChatRequest.message` must be 1 to 4000 characters. Whitespace-only text is accepted (confirmed). A provider reply with `null` content returns 200 with `"reply": null` and is logged as success (confirmed).
+### Quality check
+Unchanged: `evals/run.py` scores 10 cases by keywords against `baseline.json`; exit 1 on a drop, 2 if incomplete. It is not connected to CI.
 
-### Rate limiting
-`limiter._history` maps a user ID to a `deque` of timestamps. Entries older than 60 s are removed; if `RATE_LIMIT_PER_MINUTE` remain, the request gets 429 with `Retry-After`. Cache hits and failed requests count too.
-
-The ID comes from the client, so changing it bypasses the limit (confirmed). Old IDs are never removed, so memory can grow without bound.
-
-### Token tracking
-Provider `total_tokens` is stored for each successful call. Tokens spent by failed or timed-out attempts are unknown and not counted. `tokens_saved` is the token count of the original answer, added on each cache hit, so it is an estimate. No prices are stored and **no cost is calculated**.
-
-### Caching
-Key: SHA-256 of `LLM_MODEL | SYSTEM_PROMPT | message`, with runs of whitespace collapsed. Lifetime: `CACHE_TTL_SECONDS` (3600). Mock and empty replies are not stored.
-
-Known problems:
-- **Collapsing whitespace is unsafe for code.** Two Python snippets that differ only in indentation share a key (confirmed).
-- The cache is shared by all users.
-- A backup model's answer is stored under the main model's key.
-- `reasoning_effort` and base URL are not part of the key.
-- Expired rows are never deleted.
-
-### User identification and access control
-`x-user-id` (default `guest`, maximum 50 characters) is a label, not an identity. `auth._password_matches` decodes the Basic header, ignores the username and compares the password with `secrets.compare_digest`. With no password set, the app is open locally and returns 503 when the `RENDER` environment variable exists (except `/hello`). There are no roles.
-
-### Personal information protection
-❌ **Not implemented.** Messages go to the provider unchanged. Replies are stored unencrypted in the `cache` table. Questions are stored only as part of a hash, but replies can repeat personal details.
-
-### Quality evaluation
-`evals/run.py` asks each question in `cases.json` with the backup disabled. `is_correct` requires one word from every group to appear as a substring. The score is compared with `baseline.json`. Exit codes: 0 passed, 1 score dropped, 2 incomplete or not configured.
-
-Limits: keyword matching can pass wrong answers; 10 easy cases; one run each although output varies; the baseline's model name is saved but not compared; the command is not connected to CI or deployment, so it blocks nothing automatically.
-
-### Logging and monitoring
-One database row per successful, cached or failed request. Rate-limited, unauthorized and invalid requests are not logged. A failed row names the main model even if the backup was tried; the `error` column lists the attempts. The error is not printed to the console. There are no alerts, metrics export or request IDs.
+### Logging
+One row per successful, cached, shared or failed request. Refused requests (401, 422, 429) are not logged. Database failures are written to the console without message text.
 
 ## 5. API
 
-Authentication: HTTP Basic (any username) on all paths below except `/hello`, when `APP_PASSWORD` is set.
+Authentication: `POST /chat` needs `X-API-Key`. `/hello` is open. Every other path needs HTTP Basic (any username) when `APP_PASSWORD` is set.
 
 | Method and path | Purpose |
 |---|---|
@@ -175,36 +150,36 @@ Authentication: HTTP Basic (any username) on all paths below except `/hello`, wh
 Example:
 
 ```bash
-curl -u user:YOUR_PASSWORD http://127.0.0.1:8000/chat \
-  -H "Content-Type: application/json" -H "x-user-id: demo" \
+curl http://127.0.0.1:8000/chat \
+  -H "Content-Type: application/json" -H "X-API-Key: YOUR_CLIENT_KEY" \
   -d '{"message": "What is a queue?"}'
 ```
 
 PowerShell:
 
 ```powershell
-curl.exe -u user:YOUR_PASSWORD http://127.0.0.1:8000/chat -H "Content-Type: application/json" -d '{\"message\": \"What is a queue?\"}'
+curl.exe http://127.0.0.1:8000/chat -H "X-API-Key: YOUR_CLIENT_KEY" -H "Content-Type: application/json" -d '{\"message\": \"What is a queue?\"}'
 ```
 
 Response (illustrative values):
 
 ```json
 {"reply": "...", "model": "gemini-3.5-flash-lite", "latency_ms": 1800,
- "tokens": 60, "attempts": 1, "cached": false}
+ "tokens": 60, "attempts": 1, "cached": false, "shared": false}
 ```
 
-`GET /stats` fields: `total`, `failed`, `cache_hits`, `avg_model_latency_ms`, `avg_cache_latency_ms`, `total_tokens`, `tokens_saved`.
+`GET /stats` fields: `total`, `failed`, `cache_hits`, `shared_calls`, `avg_model_latency_ms`, `avg_cache_latency_ms`, `total_tokens`, `tokens_saved`.
 
-`GET /dashboard`: `{"models": [{"model", "count"}], "recent": [{"created_at", "model", "latency_ms", "total_tokens", "success", "cached"}]}`.
+`GET /dashboard`: `{"models": [{"model", "count"}], "recent": [{"created_at", "model", "latency_ms", "total_tokens", "success", "cached", "coalesced"}]}`.
 
 | Code | Meaning |
 |---|---|
-| 401 | Missing or wrong password |
-| 422 | Invalid message or user ID too long |
+| 401 | Missing or wrong API key or password |
+| 422 | Missing, blank or too long message |
 | 429 | Rate limit; see `Retry-After` |
 | 502 | Model call failed |
-| 503 | On Render without `APP_PASSWORD` |
-| 500 | Unhandled error, for example a database failure |
+| 503 | No API clients configured, or on Render without `APP_PASSWORD` |
+| 500 | Unhandled error |
 
 ## 6. Database
 
@@ -223,6 +198,7 @@ erDiagram
         TEXT user_id
         INTEGER cached
         INTEGER tokens_saved
+        INTEGER coalesced
     }
     cache {
         TEXT key PK
@@ -233,108 +209,100 @@ erDiagram
     }
 ```
 
-- `created_at` defaults to `CURRENT_TIMESTAMP` (UTC). `cached` and `tokens_saved` default to 0. There are no other constraints and no extra indexes.
+- `created_at` defaults to `CURRENT_TIMESTAMP` (UTC). `cached`, `tokens_saved` and `coalesced` default to 0. `cache` has an index on `saved_at`.
 - **Migration:** `database.init_db` runs at startup, reads `PRAGMA table_info` and adds missing columns. There is no schema version or rollback.
-- `cache` is created on first use by `cache._connect`.
+- `cache` is created at startup by `cache.init_cache`. The database uses WAL mode.
 - Writes: `log_request` inserts; `cache.put` uses `INSERT OR REPLACE`. All values are passed as query parameters.
-- Each operation opens and closes its own connection.
+- Each operation opens and closes its own connection; during `/chat` it runs in a worker thread.
+- Rows written before this change hold client-typed IDs in `user_id`, which were never verified.
 
-## 7. Engineering concepts
+## 7. Engineering concepts and trade-offs
 
-| Concept | In this code | Caveat |
+| Improvement | Benefit | Cost |
 |---|---|---|
-| Asynchronous I/O | `await client.post`, `asyncio.sleep` | SQLite calls in `chat` are synchronous and block the event loop |
-| Concurrency | One event loop; `/stats` and `/dashboard` run in FastAPI's thread pool | No protection against many identical misses all calling the model |
-| Caching | `cache.py`, expiry by age | Exact match only |
-| Retry | `llm.ask_model` | No jitter or overall deadline |
-| Timeout | `httpx.AsyncClient(timeout=...)` | Per operation |
-| Fault tolerance | Backup model | Same provider and key |
-| Rate limiting | Sliding window log | Single process, bypassable |
-| Idempotency | ❌ None | A client retry can call the model again |
-| Security | Password, validation, parameter queries, `textContent` in the dashboard | See section 10 |
-| Consistency | Each write is one transaction | Cache write and log write are separate, so one can succeed alone |
+| SQLite calls in `asyncio.to_thread` | A slow disk no longer freezes the event loop | Thread overhead; lower throughput in our load test |
+| WAL mode and 10 s busy timeout | Fewer "database is locked" errors | Extra `-wal` and `-shm` files |
+| Shared HTTP client | Reuses connections | Lifecycle to manage; gain not measured |
+| Expiry cleanup on write | No scheduler needed | Small extra work per write; idle databases keep old rows until restart |
+| Limiter keyed by verified client | Bounded memory | Still per process |
+| Deadline with per-model share | Bounded wait, backup gets a turn | A slow but working main answer may be cut off |
+| In-flight sharing | One model call for identical requests | Per process; work continues if all callers leave |
+| Survive database errors | User keeps the answer | Logs can be incomplete |
+
+| Concept | Where | Caveat |
+|---|---|---|
+| Asynchronous I/O | Model calls, threaded database calls | `/stats` and `/dashboard` use FastAPI's thread pool |
+| Concurrency | `service._inflight`, limiter runs without `await` | Single process only |
+| Retry and timeout | `llm.ask_model` | No jitter, `Retry-After` from provider ignored |
+| Fault tolerance | Backup model | Same provider |
+| Idempotency | ❌ No idempotency keys | In-flight sharing only merges requests that overlap |
+| Security | Sections 4 and 10 | |
+| Consistency | Each write is one transaction | Cache and log writes are separate |
 
 ## 8. Testing
 
 ```bash
+pip install -r requirements.txt
 python -m pytest
-```
-
-To measure coverage:
-
-```bash
-pip install pytest-cov
 python -m pytest --cov=app --cov=evals --cov-report=term-missing
 ```
 
-**Result while preparing this document** (commit `020c8d7`, Linux, Python 3.13.18): **9 passed**, 1 deprecation warning. Line coverage of `app` and `evals`: **84%**.
+**Result** (Linux, Python 3.13.18): **80 passed**, 1 deprecation warning. **98% line coverage** (377 statements, 9 missed).
 
-| File | Coverage | Main gap |
-|---|---|---|
-| `app/llm.py` | 56% | Real `_call` and HTTP status handling |
-| `evals/run.py` | 78% | Error and baseline edge cases |
-| `app/auth.py` | 92% | Malformed headers |
-| `app/main.py` | 94% | 502 path |
-
-On the author's Windows laptop (Python 3.14.6), the earlier 6-test version passed. A 9-test run there has not been reported.
-
-| Type | Present |
+| File | Covers |
 |---|---|
-| Unit | Scoring |
-| Integration and API | Chat, fallback, cache, limit, migration, dashboard, password |
-| Security | Wrong or missing password, closed public server |
-| Untested | 4xx/5xx retry rules, timeout settings, cache expiry, limit window expiry, database failure, malformed provider reply, browser interaction |
+| `tests/test_cache.py` | Whitespace, configuration changes, client isolation, expiry |
+| `tests/test_auth_and_limits.py` | Keys, bypass attempts, global limit, key leakage, password |
+| `tests/test_validation.py` | Blank, empty, maximum length |
+| `tests/test_llm.py` | Real `_call` on a fake network: invalid bodies, status codes, deadline |
+| `tests/test_concurrency.py` | Sharing, isolation, shared failure, cancellation |
+| `tests/test_app.py`, `tests/test_evals.py` | Logging, migration, database failure, dashboard, quality check |
 
-Model calls are faked in tests, so they do not prove the live API works.
+**Untested or weak critical paths**
+- The live provider API, including `reasoning_effort` and connection reuse.
+- Windows, and deployment.
+- Very heavy concurrent database writes, disk full, corrupted database.
+- Shutdown while requests are running.
+- Dashboard JavaScript has no automated tests (one manual browser check in mock mode).
+- `evals/run.py`: pause between cases, a changed case count, missing baseline.
 
 ## 9. Performance
 
-### Load test (gateway only, mock replies)
-`loadtest.py`: 500 `POST /chat` requests, 20 at a time, unique messages and user IDs. Each request misses the cache, gets a mock reply and writes one log row.
+### Old versus new, same environment
+Same Linux machine (2 CPUs), mock replies, `loadtest.py`: 500 requests at concurrency 20, unique messages. Five runs each, alternating. Values are medians.
 
-| Environment | Errors | Throughput | p50 | p95 |
+| Version | Errors | Throughput (range) | p50 | p95 |
 |---|---|---|---|---|
-| Author's Windows laptop | 0 | 56 req/s | 342 ms | 386 ms |
-| Linux cloud workspace | 0 | 549 req/s | 28 ms | 83 ms |
+| Before | 0 | 490 req/s (425 to 512) | 32 ms | 90 ms |
+| After | 0 | 380 req/s (358 to 460) | 41 ms | 116 ms |
 
-One run each. Hardware was not recorded. The load generator ran on the same machine. The Linux run was on the same stage 6 code before it was pushed. The cause of the difference has not been investigated. These figures say nothing about model capacity.
+**The new version is about 22% slower in this test.** The likely cause is the extra thread hand-offs and task per request, but it was not profiled. The test cannot show the benefits: with a mock model there are no network connections to reuse and no identical requests. Rate limits were raised, and the new run uses one API key instead of many typed IDs. The load generator ran on the same machine.
 
-### Live observations (author's own testing)
-| Observation | Value | Sample |
-|---|---|---|
-| `gemini-3.8-flash`, long answer | 85.8 s, 1490 tokens | 1 |
-| Same question after shorter prompt and low reasoning | 17.8 s, 195 tokens | 1 |
-| `gemini-3.5-flash-lite` | 1.9 s, 65 tokens | 1, different question |
-| Cache hits | 26 to 94 ms | A handful |
-| Average successful model call at one dashboard snapshot | 20.2 s | Mixed models and settings |
-| Quality score, normal prompt | 10/10 | 1 run |
-| Quality score, "Reply with one word only." | 6/10, flagged | 1 run |
+The earlier Windows laptop result (56 req/s, p50 342 ms, p95 386 ms) belongs to the **old** version. Rerun it on the new one before quoting a figure.
 
-These are not controlled comparisons.
+### Earlier live observations (old version)
+Cached repeats took 26 to 94 ms. A "Reply with one word only." prompt lowered the quality score from 10/10 to 6/10 (one run). Read timeouts and 503s were seen on `gemini-3.8-flash`.
 
-**Provider failures seen:** 503 and read timeouts on `gemini-3.8-flash` during an evaluation run. The author changed `LLM_MODEL` by hand and the next run completed. This was **not** automatic fallback: the evaluation disables the backup.
-
-**Not measured:** meaningful cache hit ratio (a snapshot showed 5 of 13, all self-testing), cost, recovery time, CPU and memory, behaviour of the deployed service.
+**Not measured:** live behaviour of the new code, cache hit ratio under real use, cost, recovery time, CPU and memory.
 
 ## 10. Security
 
 | Area | Current state |
 |---|---|
-| API key | In `.env` or host environment; `.env` is in `.gitignore` and not in the audited files. Git history was not scanned for secrets |
-| Authentication | Shared password, Basic scheme |
-| Authorization | None |
-| Validation | Message and user ID length |
+| Secrets | `.env` or host variables; `.env` is ignored by Git. Git history was not scanned for secrets |
+| API clients | One key each, resolved on the server; keys are not logged or returned |
+| Dashboard | Shared password |
+| Authorization | None: any valid client may ask; any password holder sees all statistics |
+| Validation | Message content and length |
 | Injection | SQL parameters; dashboard uses `textContent` |
-| Transport | Local use is plain HTTP, so the password is not encrypted in transit |
 
-**Vulnerabilities and limits**
-1. No limit on password guessing (20 wrong attempts all returned 401 with no delay or lockout).
-2. Rate limit bypass by changing `x-user-id`, which can exhaust the API quota.
-3. Memory growth from many user IDs.
-4. No personal data masking, and cached replies are shared.
-5. No prompt-injection defence.
-6. Provider error details are stored in the database.
-7. No security headers or audit log.
+**Remaining limits**
+1. Keys and password are plain text in the environment; revoking a key means editing it and restarting.
+2. No limit on guessing the password or keys (long random keys make guessing impractical; a weak password does not).
+3. Local use is plain HTTP. Use HTTPS for anything remote.
+4. No personal data masking or prompt-injection defence.
+5. Cached replies are unencrypted on disk.
+6. No security headers, audit log or request size limit before parsing.
 
 ## 11. Installation and execution
 
@@ -342,9 +310,9 @@ These are not controlled comparisons.
 
 ```
 ai-gateway/
-  app/      main.py auth.py cache.py config.py database.py limiter.py llm.py static/index.html
+  app/      main.py auth.py clients.py service.py cache.py config.py database.py limiter.py llm.py static/index.html
   evals/    run.py cases.json baseline.json
-  tests/    conftest.py test_app.py test_evals.py
+  tests/    conftest.py and test_*.py
   docs/     dashboard.png
   loadtest.py  requirements.txt  .env.example  README.md
 ```
@@ -361,7 +329,13 @@ python -m uvicorn app.main:app --reload
 
 On macOS or Linux use `source venv/bin/activate` and `cp`. The database is created automatically.
 
-**Variables:** `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_BACKUP_MODEL`, `LLM_TIMEOUT`, `LLM_RETRIES`, `LLM_REASONING_EFFORT`, `DB_PATH`, `RATE_LIMIT_PER_MINUTE`, `CACHE_TTL_SECONDS`, `APP_PASSWORD`, `MOCK_MODE`. `RENDER` is set by the host.
+Before `/chat` works, make a key and put it in `.env` as `CLIENT_API_KEYS=dashboard:THE_KEY`:
+
+```
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+**Variables:** `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_BACKUP_MODEL`, `LLM_TIMEOUT`, `LLM_RETRIES`, `LLM_REASONING_EFFORT`, `DB_PATH`, `RATE_LIMIT_PER_MINUTE`, `CACHE_TTL_SECONDS`, `APP_PASSWORD`, `CLIENT_API_KEYS`, `GLOBAL_RATE_LIMIT_PER_MINUTE`, `REQUEST_DEADLINE`, `MOCK_MODE`. `RENDER` is set by the host.
 
 **Quality check** (real API calls):
 
@@ -370,110 +344,90 @@ python -m evals.run --save-baseline
 python -m evals.run
 ```
 
-**Load test:** in a second terminal set `MOCK_MODE=1` and `DB_PATH=loadtest.db`, start Uvicorn on port 8001, then run `python loadtest.py` in the first.
+**Load test:** in a second terminal set `MOCK_MODE=1` and `DB_PATH=loadtest.db`, also set `RATE_LIMIT_PER_MINUTE=100000` and `GLOBAL_RATE_LIMIT_PER_MINUTE=100000`, start Uvicorn on port 8001, then run `python loadtest.py` in the first.
 
-**Deployment on Render (not yet verified):** create a Web Service from the repository; build `pip install -r requirements.txt`; start `uvicorn app.main:app --host 0.0.0.0 --port $PORT`; set the API key, models and `APP_PASSWORD`. Render's free plan sleeps when idle and does not keep local files, so logs and cache are lost.
+**Deployment on Render (not yet verified):** create a Web Service from the repository; build `pip install -r requirements.txt`; start `uvicorn app.main:app --host 0.0.0.0 --port $PORT`; set the provider key, models, `APP_PASSWORD` and `CLIENT_API_KEYS`. Render's free plan sleeps when idle and does not keep local files, so logs and cache are lost.
 
 ## 12. Limitations and known issues
 
-**Bugs**
-- Cache key ignores indentation and line breaks.
-- `null` model content is returned and logged as success.
-- Malformed provider responses skip retry and fallback.
-- Blank messages are accepted.
+**Fixed in this phase:** whitespace-insensitive cache keys; incomplete cache configuration; cache shared between callers; forgeable identity and rate limit bypass; blank messages accepted; empty replies logged as success; malformed replies skipping the backup; no overall deadline; blocking database calls during `/chat`; new HTTP client per call; expired rows never deleted; unbounded limiter memory; duplicate calls for simultaneous identical requests.
 
-**Architecture and scale:** blocking SQLite on the event loop; in-memory limiter; single instance; a new HTTP client per call; no request deadline; log table grows forever.
-
-**Technical debt:** unpinned dependencies; settings and `SYSTEM_PROMPT` are module globals that `evals` changes at run time; no CI; no structured logging.
-
-**Incomplete:** cost tracking, data masking, real users, multiple providers, automatic deployment gate.
+**Remaining:** one process only; same provider for backup; lower load-test throughput; request log grows forever; unpinned dependencies; no CI or structured logging; no cost tracking, masking, accounts or idempotency keys; deployment unverified.
 
 ## 13. Future improvements
 
-**Essential**
-1. Keep whitespace in the cache key.
-2. Treat empty or malformed replies as failures that trigger fallback.
-3. Reject blank messages.
-4. Add an overall request deadline and reuse one `httpx.AsyncClient`.
-5. Move database calls off the event loop, then load test again.
-6. Limit login attempts and add a global quota.
+**Essential:** verify against the live API and on Windows; pin dependencies; run tests in CI; add log retention.
 
-**Advanced**
-- Per-user API keys; Redis for limits and cache; PostgreSQL with migrations.
-- Circuit breaker, jitter and `Retry-After` support.
-- A second provider; streaming.
-- Cost per request from a price table.
-- 50+ evaluation cases run in CI.
+**Advanced:** Redis for limits and in-flight sharing; PostgreSQL; circuit breaker and jitter; second provider; hashed keys; cost per request; 50+ quality cases.
 
-**Enterprise**
-- Teams, roles and budgets; personal data masking; audit logs.
-- Metrics, tracing and alerts; several instances behind a load balancer.
-- Secret manager and data retention rules.
+**Enterprise:** teams, roles and budgets; secret manager; data masking; metrics, tracing and alerts; several instances behind a load balancer.
 
 ## 14. Interview preparation
 
-### Design decisions
-| Decision | Gain | Cost |
+### Decisions to understand
+| Decision | Why | What you give up |
 |---|---|---|
-| Gateway as a separate service | One place for reliability and logging | Extra hop and failure point |
-| SQLite and memory | Easy to run | One instance only |
-| Exact-match cache | Predictable | Few hits for reworded questions |
-| Retry, then fallback | Survives brief failures | Long worst-case wait |
-| Keyword evaluation | Cheap and repeatable scoring | Shallow |
+| API key gives identity | The server cannot trust a typed name | Key management |
+| Per-client and global limits | Fairness plus quota protection | Busy clients can fill the global limit |
+| Client in cache key | No cross-client leaks | Fewer cache hits |
+| Exact message in key | Correctness for code | Fewer cache hits |
+| No retry on invalid output | Avoid paying twice | A one-off glitch goes to the backup |
+| Deadline shared between models | Backup always gets time | Slow main answers can be cut |
+| Threads for SQLite | Event loop stays free | Measured throughput fell |
+| Share in-flight requests | Fewer duplicate calls | Only within one process |
 
 ### 20 technical questions
-1. **What happens in `/chat`?** Password, validation, limit, cache, model, log, reply.
-2. **Why `async def`?** The server can serve others while waiting for the model.
-3. **What blocks the event loop?** The SQLite calls.
-4. **Which errors are retried?** 429, 500, 502, 503, 504, network errors.
-5. **Why not retry 401?** The key will still be wrong.
-6. **What does 404 do?** Skips to the backup.
-7. **What is the backoff?** `2**retry` seconds; 1 s by default.
-8. **How does the limiter work?** Timestamps in a deque, old ones removed.
-9. **Why `time.monotonic`?** Clock changes do not affect it.
-10. **Why `time.time` in the cache?** Saved times must survive restarts.
-11. **What is in the cache key?** Model, prompt, normalised message.
-12. **Why hash it?** Fixed-size key; it is not encryption.
-13. **Why include the prompt?** Old answers must not survive a prompt change.
-14. **What does `compare_digest` prevent?** Timing attacks on the password comparison.
-15. **Is Basic auth encrypted?** No. It needs HTTPS.
-16. **How is SQL injection prevented?** Query parameters.
-17. **How is XSS prevented?** `textContent`.
-18. **What does `lifespan` do?** Runs `init_db` at startup.
-19. **How do tests avoid the real API?** `monkeypatch` replaces `_call` or `ask_model`.
-20. **What are p50 and p95?** Times within which 50% and 95% of requests finished.
+1. **Steps in `/chat`?** Key, validation, limit, share or cache, model, log.
+2. **Why not trust `x-user-id`?** Anyone can type anything.
+3. **What is `Depends` doing?** Runs the key check and passes the client name in.
+4. **Why `compare_digest`?** Comparison time does not reveal how much matched.
+5. **401 or 429?** Unknown caller, or known caller over the limit.
+6. **Why not count refused requests?** They used no model quota.
+7. **What is in the cache key?** Client, provider, models, prompt, settings, exact message.
+8. **Why JSON before hashing?** Field boundaries stay unambiguous.
+9. **How is expiry done?** Filtered on read, deleted on write and startup.
+10. **Why `to_thread`?** SQLite calls block.
+11. **What is WAL?** Writes go to a separate log, so readers are not blocked.
+12. **How are identical requests merged?** One task per key.
+13. **Why no lock there?** No `await` between check and create on one event loop.
+14. **What does `shield` do?** Protects the shared task from one caller's cancellation.
+15. **What makes a response invalid?** No non-blank text at the expected place.
+16. **Why not retry 401?** It will fail again.
+17. **Timeout or deadline?** One attempt, or all attempts.
+18. **How are network tests written?** `httpx.MockTransport`.
+19. **Why validate without trimming?** Indentation is part of the question.
+20. **Is 98% coverage proof of correctness?** No. It shows lines ran, not that every case is right.
 
 ### 10 system design questions
-1. **Run three instances?** Shared Redis and PostgreSQL.
-2. **Handle 1,000 requests/s?** Async database, pooling, more instances, provider quota.
-3. **Add a provider?** An adapter per provider with one common result type.
-4. **Per-team budgets?** Keys, price table, atomic counters.
-5. **Stream replies?** Server-sent events; decide when to cache.
-6. **Semantic caching?** Embeddings and a similarity threshold; risk of wrong matches.
-7. **Zero-downtime prompt change?** Version prompts, evaluate, roll out gradually.
-8. **Store millions of logs?** Partition, aggregate, expire.
-9. **Protect private data?** Mask before sending; restrict and encrypt storage.
-10. **Monitor health?** Error rate, p95, fallback rate, tokens.
+1. **Three instances?** Shared limits and in-flight state in Redis, shared database.
+2. **10,000 clients?** Hashed keys in a database, looked up by prefix.
+3. **Key rotation without restart?** Keys in a database with expiry.
+4. **Second provider?** An adapter per provider, one result type.
+5. **Budgets?** Price table and atomic counters.
+6. **Streaming?** Server-sent events; cache only completed valid answers.
+7. **Semantic cache?** Embeddings and thresholds, with wrong-match risk.
+8. **Safe prompt rollout?** Version, evaluate, release gradually.
+9. **Large logs?** Partition, aggregate, expire.
+10. **Monitoring?** Error rate, p95, fallback rate, tokens, limit refusals.
 
 ### 10 hard questions
-1. **Both models are down?** Up to about four minutes of waiting, then 502.
-2. **Why is a backup from the same provider weak?** One outage or key affects both.
-3. **A retry after a timeout: any risk?** The first call may still be processed and use quota.
-4. **100 identical requests at once?** All can miss and call the model; merge in-flight requests.
-5. **Database fails after the model answers?** The user gets 500 and the answer is lost.
-6. **Server restarts?** Limits reset; SQLite survives locally but not on Render's free plan.
-7. **Can your limiter be bypassed?** Yes, by changing the header.
-8. **Can the cache return a wrong answer?** Yes, with indented code.
-9. **Does 10/10 prove quality?** No. Ten keyword checks, one run.
-10. **Did your fallback ever work in production?** There is no production. It is tested with a simulated timeout only.
+1. **Why is the new version slower?** Probably thread and task overhead; not profiled yet.
+2. **Was the change worth it?** It buys correctness and safety; measure on real traffic.
+3. **Both models down?** 502 within about the deadline.
+4. **Same prompt, two clients?** Two model calls, by design.
+5. **Client leaves mid-request?** The shared task finishes and may still use tokens.
+6. **A stolen key?** Usable until removed; limited by rate limits.
+7. **Can caches still be stale?** Yes, for facts that change within the TTL, or if the provider changes a model behind the same name.
+8. **Database down?** `/chat` can still answer; statistics are lost.
+9. **Limiter after restart?** Resets.
+10. **Is it production-ready?** No, and say why from section 12.
 
 ## 15. Summary
 
-AI Gateway is a FastAPI prototype that forwards questions to Gemini models with retry and backup-model logic, per-user rate limiting, exact-match caching, SQLite request logging, a dashboard, shared-password protection and a keyword-based quality check. It has 9 passing tests and has not been run as a verified public deployment.
+AI Gateway is a FastAPI prototype in front of Gemini models with client API keys, per-client and global rate limits, an exact-match cache isolated per client, response validation with backup-model fallback, a request deadline, sharing of identical in-flight requests, SQLite logging, a dashboard and a keyword quality check. 80 automated tests pass with faked model calls.
 
-**Resume draft** (use only what you can explain):
+**Resume draft** (after you have run it live and can explain it):
 
 > **AI Gateway** | Python, FastAPI, SQLite, httpx
-> - Built an LLM gateway with retries, backup-model fallback, response caching and per-user rate limits.
-> - Added a 10-case quality check that flagged a bad prompt (score 10/10 to 6/10).
-> - Load tested the gateway with mock replies: 500 requests at concurrency 20, 0 errors, 56 requests/s on a laptop.
+> - Built an LLM gateway with API-key authentication, rate limiting, caching and backup-model fallback.
+> - Fixed cache-isolation, rate-limit bypass and response-validation defects, with 80 automated tests (98% line coverage).

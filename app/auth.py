@@ -1,4 +1,4 @@
-"""Password protection. The browser shows a login box; any username works."""
+"""Password protection for the dashboard pages. /chat uses API keys instead (clients.py)."""
 import base64
 import secrets
 
@@ -20,7 +20,7 @@ def _password_matches(header: str) -> bool:
 
 
 async def require_password(request: Request, call_next):
-    if request.url.path == "/hello":  # health check stays open
+    if request.url.path in ("/hello", "/chat"):  # open health check; /chat checks API keys
         return await call_next(request)
     if not config.APP_PASSWORD:
         if config.ON_RENDER:  # never run open on a public server

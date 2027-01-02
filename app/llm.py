@@ -1,5 +1,6 @@
 """Talks to the AI model: retries temporary failures, then tries a backup model."""
 import asyncio
+import time
 
 import httpx
 
@@ -9,9 +10,43 @@ SYSTEM_PROMPT = "Answer clearly and briefly, in under 150 words unless asked for
 TEMPORARY_CODES = {429, 500, 502, 503, 504}  # worth retrying
 KEY_OR_REQUEST_CODES = {400, 401, 403}  # retrying or switching model will not help
 
+_client = None     # one shared client, so connections are reused
+_transport = None  # tests replace this to fake the network
+
 
 class LLMError(Exception):
     pass
+
+
+class InvalidResponse(Exception):
+    """The provider answered 2xx, but there is no usable text in the answer."""
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(transport=_transport)
+    return _client
+
+
+async def close_client():
+    global _client
+    if _client is not None:
+        await _client.aclose()
+        _client = None
+
+
+def _parse(response: httpx.Response):
+    try:
+        data = response.json()
+        reply = data["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise InvalidResponse("malformed response")
+    if not isinstance(reply, str) or not reply.strip():
+        raise InvalidResponse("empty content")
+    usage = data.get("usage")
+    tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
+    return reply, tokens if isinstance(tokens, int) else 0
 
 
 async def _call(model: str, message: str):
@@ -27,13 +62,9 @@ async def _call(model: str, message: str):
     if config.LLM_REASONING_EFFORT:
         body["reasoning_effort"] = config.LLM_REASONING_EFFORT
 
-    async with httpx.AsyncClient(timeout=config.LLM_TIMEOUT) as client:
-        response = await client.post(url, headers=headers, json=body)
+    response = await _get_client().post(url, headers=headers, json=body, timeout=config.LLM_TIMEOUT)
     response.raise_for_status()
-    data = response.json()
-    reply = data["choices"][0]["message"]["content"]
-    tokens = data.get("usage", {}).get("total_tokens", 0)
-    return reply, tokens
+    return _parse(response)
 
 
 async def ask_model(message: str):
@@ -42,14 +73,25 @@ async def ask_model(message: str):
         return f"[mock reply] You said: {message}", 0, "mock", 1
 
     models = [m for m in (config.LLM_MODEL, config.LLM_BACKUP_MODEL) if m]
+    deadline = time.monotonic() + config.REQUEST_DEADLINE
     errors = []
     attempts = 0
-    for model in models:
+    for position, model in enumerate(models):
+        # Share the remaining time, so a slow main model cannot use all of it.
+        share = (deadline - time.monotonic()) / (len(models) - position)
+        model_deadline = time.monotonic() + share
         for retry in range(config.LLM_RETRIES + 1):
+            left = model_deadline - time.monotonic()
+            if left <= 0:
+                break
             attempts += 1
             try:
-                reply, tokens = await _call(model, message)
+                # wait_for limits the whole call; the httpx timeout only limits each network step
+                reply, tokens = await asyncio.wait_for(_call(model, message), min(left, config.LLM_TIMEOUT))
                 return reply, tokens, model, attempts
+            except InvalidResponse as error:
+                errors.append(f"{model}: {error}")
+                break  # go to the backup instead of paying for the same bad answer again
             except httpx.HTTPStatusError as error:
                 code = error.response.status_code
                 errors.append(f"{model}: HTTP {code}")
@@ -57,8 +99,11 @@ async def ask_model(message: str):
                     raise LLMError("; ".join(errors))
                 if code not in TEMPORARY_CODES:
                     break  # for example 404: go straight to the next model
-            except httpx.TransportError as error:  # timeouts and network problems
+            except (httpx.RequestError, asyncio.TimeoutError) as error:
                 errors.append(f"{model}: {type(error).__name__}")
             if retry < config.LLM_RETRIES:
-                await asyncio.sleep(2**retry)
-    raise LLMError("; ".join(errors))
+                pause = 2**retry
+                if model_deadline - time.monotonic() <= pause:
+                    break
+                await asyncio.sleep(pause)
+    raise LLMError("; ".join(errors) or "request deadline reached")

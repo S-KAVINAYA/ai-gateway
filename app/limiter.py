@@ -1,5 +1,5 @@
-"""Sliding window limit: each user gets N requests in any 60 seconds.
-Kept in memory, so it resets on restart and works for one server only."""
+"""Sliding 60-second window, with a limit per client and one for everybody together.
+Kept in memory: it resets on restart and works for one server process only."""
 import math
 import time
 from collections import defaultdict, deque
@@ -7,20 +7,30 @@ from collections import defaultdict, deque
 from app import config
 
 WINDOW = 60
-_history = defaultdict(deque)
+_clients = defaultdict(deque)  # only authenticated names get here, so this cannot grow without limit
+_everyone = deque()
 
 
-def check(user_id: str) -> int:
-    """Return 0 if allowed, otherwise the number of seconds to wait."""
+def check(client: str) -> int:
+    """Return 0 if allowed, otherwise the number of seconds to wait.
+    Must run on the event loop (no await inside), so two requests cannot interleave."""
     now = time.monotonic()
-    times = _history[user_id]
-    while times and now - times[0] >= WINDOW:
-        times.popleft()
-    if len(times) >= config.RATE_LIMIT_PER_MINUTE:
-        return max(1, math.ceil(WINDOW - (now - times[0])))
-    times.append(now)
+    limits = [(_clients[client], config.RATE_LIMIT_PER_MINUTE),
+              (_everyone, config.GLOBAL_RATE_LIMIT_PER_MINUTE)]
+    wait = 0
+    for times, limit in limits:
+        while times and now - times[0] >= WINDOW:
+            times.popleft()
+        if len(times) >= limit:
+            oldest = times[0] if times else now
+            wait = max(wait, max(1, math.ceil(WINDOW - (now - oldest))))
+    if wait:
+        return wait  # a refused request uses up neither limit
+    for times, _ in limits:
+        times.append(now)
     return 0
 
 
 def reset():
-    _history.clear()
+    _clients.clear()
+    _everyone.clear()

@@ -41,6 +41,7 @@ async def evaluate(cases, pause):
             print(f"{number:2} {'PASS' if ok else 'FAIL'}  {case['question']}")
         if number < len(cases):
             await asyncio.sleep(pause)
+    await llm.close_client()
     return failed, errors
 
 

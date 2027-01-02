@@ -6,20 +6,21 @@ A learning prototype that sits between a client and an LLM (Gemini through its O
 
 ## What it does
 - Retries temporary errors, then tries a backup model
-- Caches exact repeat questions for one hour
-- Limits requests per `x-user-id` (a label, not a verified identity)
+- Validates model answers and enforces an overall deadline
+- Identifies API clients by key, with per-client and global rate limits
+- Caches exact repeat questions per client for one hour, and merges identical requests in progress
 - Logs latency, tokens and failures, shown on a dashboard
-- Optional shared password
+- Password for the dashboard pages
 - Manual quality check against a saved baseline
 
-Not implemented: cost calculation, personal data masking, user accounts, multiple providers.
+Not implemented: cost calculation, personal data masking, user accounts, multiple providers, multiple server instances.
 
 ## Request flow
 ```mermaid
 flowchart LR
-    A[Password] --> B[Rate limit] --> C{Cached?}
+    A[API key] --> B[Validate and rate limit] --> C{Cached or already running?}
     C -- yes --> E[Log and reply]
-    C -- no --> D[Model with retry and backup] --> E
+    C -- no --> D[Model, then backup] --> E
 ```
 
 ## Run (Windows)
@@ -29,7 +30,13 @@ flowchart LR
     copy .env.example .env
     python -m uvicorn app.main:app --reload
 
-Open http://127.0.0.1:8000/. Without an API key it returns mock replies.
+In `.env`, set `CLIENT_API_KEYS=dashboard:YOUR_KEY`. Make a key with:
+
+    python -c "import secrets; print(secrets.token_urlsafe(32))"
+
+Open http://127.0.0.1:8000/ and enter that key in the question box. Without a provider key (`LLM_API_KEY`) it returns mock replies.
+
+Call the API with the header `X-API-Key: YOUR_KEY`.
 
 ## Test and evaluate
     python -m pytest
@@ -37,16 +44,15 @@ Open http://127.0.0.1:8000/. Without an API key it returns mock replies.
     python -m evals.run
 
 ## Measured
-- 9 tests pass, 84% line coverage (Linux, Python 3.13)
-- Mock load test on a Windows laptop: 500 requests, concurrency 20, 0 errors, 56 req/s, p95 386 ms
-- A "one word only" prompt lowered the quality score from 10/10 to 6/10
+- 80 tests pass, 98% line coverage (Linux, Python 3.13, faked model calls)
+- Mock load test, same Linux machine, median of 5 runs: 380 req/s after the fixes, 490 req/s before
 
-Single runs of a small project, not production benchmarks.
+Small tests, not production benchmarks.
 
 ## Known limits
-- Cache ignores differences in indentation and line breaks
-- Rate limit can be bypassed and resets on restart
-- SQLite calls block the server
-- Public deployment not yet verified
+- One server process; limits reset on restart
+- Plain-text keys in environment variables
+- No personal data masking
+- Not yet verified on a public host
 
 Full details: [AI_GATEWAY_DOCUMENTATION.md](AI_GATEWAY_DOCUMENTATION.md)

@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from app import config
+from app import clients, config
 
 
 async def main():
@@ -17,23 +17,25 @@ async def main():
     parser.add_argument("--requests", type=int, default=500)
     parser.add_argument("--concurrency", type=int, default=20)
     args = parser.parse_args()
-    auth = ("load", config.APP_PASSWORD) if config.APP_PASSWORD else None
+    keys = list(clients.parse(config.CLIENT_API_KEYS).values())
+    if not keys:
+        print("Set CLIENT_API_KEYS in .env first.")
+        return
+    headers = {"x-api-key": keys[0]}
     limit = asyncio.Semaphore(args.concurrency)
     times, errors = [], 0
 
-    async with httpx.AsyncClient(base_url=args.url, auth=auth, timeout=30) as client:
-        check = await client.post("/chat", json={"message": "check"}, headers={"x-user-id": "check"})
+    async with httpx.AsyncClient(base_url=args.url, headers=headers, timeout=30) as client:
+        check = await client.post("/chat", json={"message": "check"})
         if check.status_code != 200 or check.json()["model"] != "mock":
-            print("Stopped: the server must be running in mock mode (MOCK_MODE=1).")
+            print(f"Stopped (HTTP {check.status_code}): the server must run in mock mode with high rate limits.")
             return
-        run_id = int(time.time())
-
         async def one(number):
             nonlocal errors
             async with limit:
                 start = time.perf_counter()
                 try:
-                    response = await client.post("/chat", json={"message": f"q{number}"}, headers={"x-user-id": f"u{run_id}-{number}"})
+                    response = await client.post("/chat", json={"message": f"q{number}"})
                     response.raise_for_status()
                     times.append((time.perf_counter() - start) * 1000)
                 except httpx.HTTPError:
